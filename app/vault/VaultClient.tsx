@@ -625,6 +625,22 @@ const [customerName, setCustomerName] =
             </div>
           </Link>
 
+          <Link
+            href={cardCode ? `/apple/guide?card=${encodeURIComponent(cardCode)}` : "/apple/guide"}
+            className="group flex items-center gap-4 rounded-[28px] border border-orange-500/30 bg-gradient-to-l from-orange-500/15 to-white/[0.03] p-5 transition hover:border-orange-400 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-orange-400"
+          >
+            <span className="grid size-12 shrink-0 place-items-center rounded-2xl bg-orange-400 text-black">
+              <FaApple size={27} aria-hidden />
+            </span>
+            <span className="flex-1">
+              <span className="block font-black text-white">إنشاء حساب آبل (iCloud)</span>
+              <span className="mt-1 block text-sm leading-6 text-white/70">
+                سوِّ بريد iCloud جديد واحفظ حسابك بالخزنة.
+              </span>
+            </span>
+            <HiOutlineArrowLeft size={22} className="shrink-0 text-orange-400" aria-hidden />
+          </Link>
+
           {/* شبكة التطبيقات */}
           <section
             id="accounts"
