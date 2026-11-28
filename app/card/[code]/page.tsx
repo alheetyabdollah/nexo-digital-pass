@@ -1,17 +1,22 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
+import {
+  clearPendingActivationToken,
+  setPendingActivationToken,
+} from "@/lib/activation-token-session";
 
 type CardCheckResult = {
   card_code: string;
   status: string | null;
 };
 
-export default function CardPage() {
+function CardPageContent() {
   const params = useParams();
+  const searchParams = useSearchParams();
 
   const rawCode = Array.isArray(params.code)
     ? params.code[0]
@@ -21,7 +26,25 @@ export default function CardPage() {
     .trim()
     .toUpperCase();
 
-  const [loading, setLoading] = useState(true);
+  const activationToken = searchParams.get("token") ?? "";
+
+  useEffect(() => {
+    if (!activationToken) {
+      return;
+    }
+
+    if (/^[0-9a-f]{64}$/i.test(activationToken)) {
+      setPendingActivationToken(code, activationToken);
+    }
+
+    window.history.replaceState(
+      window.history.state,
+      "",
+      window.location.pathname
+    );
+  }, [activationToken, code]);
+
+  const [loading, setLoading] = useState(Boolean(code));
   const [validCard, setValidCard] = useState(false);
   const [isActivated, setIsActivated] = useState(false);
   const [isDisabled, setIsDisabled] = useState(false);
@@ -55,6 +78,10 @@ export default function CardPage() {
 
         const card = data as CardCheckResult | null;
 
+        if (!card || card.status !== "New") {
+          clearPendingActivationToken(code);
+        }
+
         setValidCard(!!card);
         setIsActivated(card?.status === "Activated");
         setIsDisabled(card?.status === "Disabled");
@@ -74,9 +101,6 @@ export default function CardPage() {
 
     if (code) {
       void checkCard();
-    } else {
-      setValidCard(false);
-      setLoading(false);
     }
 
     return () => {
@@ -188,5 +212,19 @@ export default function CardPage() {
         </p>
       </section>
     </main>
+  );
+}
+
+export default function CardPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="min-h-screen flex items-center justify-center bg-[#050505] text-white">
+          جاري التحقق...
+        </main>
+      }
+    >
+      <CardPageContent />
+    </Suspense>
   );
 }

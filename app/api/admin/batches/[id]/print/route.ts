@@ -613,7 +613,7 @@ export async function GET(
               );
             }
 
-            const { error: secretError } =
+            const { data: savedSecret, error: secretError } =
               await adminSupabase
                 .from("cards")
                 .update({
@@ -635,17 +635,51 @@ export async function GET(
                 .is(
                   "activation_secret_hash",
                   null
-                );
+                )
+                .select("id, activation_secret_hash")
+                .maybeSingle();
 
             if (secretError) {
               throw secretError;
             }
+
+            if (
+              savedSecret?.id !== card.id ||
+              savedSecret.activation_secret_hash !==
+                activationSecretHash
+            ) {
+              throw new Error(
+                `Activation secret was not saved for ${card.card_code}`
+              );
+            }
+
+            card.activation_secret_hash = activationSecretHash;
           } else if (
             card.activation_secret_hash !==
             activationSecretHash
           ) {
             throw new Error(
               `Activation secret mismatch: ${card.card_code}`
+            );
+          }
+
+          const { data: verifiedCard, error: verifyError } =
+            await adminSupabase
+              .from("cards")
+              .select("activation_mode, status, activation_secret_hash, activation_secret_used_at")
+              .eq("id", card.id)
+              .maybeSingle();
+
+          if (
+            verifyError ||
+            !verifiedCard ||
+            verifiedCard.activation_mode !== "secure_v2" ||
+            verifiedCard.status !== "New" ||
+            verifiedCard.activation_secret_used_at !== null ||
+            verifiedCard.activation_secret_hash !== activationSecretHash
+          ) {
+            throw new Error(
+              `Secure QR verification failed for ${card.card_code}`
             );
           }
 

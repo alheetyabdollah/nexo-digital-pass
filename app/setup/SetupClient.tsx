@@ -4,6 +4,9 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { supabase } from "@/lib/supabase";
+import { getPendingActivationToken, clearPendingActivationToken } from "@/lib/activation-token-session";
+import { deriveWebAccessSecret } from "@/lib/crypto/web-access";
+import MigrationTurnstile from "@/components/security/MigrationTurnstile";
 
 import {
   CRYPTO_VERSION,
@@ -40,6 +43,8 @@ type ActivationResult = {
   ok: boolean;
   card_code?: string;
 };
+
+type SecureActivationDraft = Record<string, string | number>;
 
 const PASSWORD_ITERATIONS = 600_000;
 const RECOVERY_ITERATIONS = 600_000;
@@ -96,6 +101,10 @@ const [password, setPassword] =
 
   const [creating, setCreating] =
     useState(false);
+  const [activationDraft, setActivationDraft] = useState<SecureActivationDraft | null>(null);
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState("");
+  const [captchaError, setCaptchaError] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -173,19 +182,9 @@ const [password, setPassword] =
         return;
       }
 
-      /*
-       * بطاقات secure_v2 الجديدة تبقى على
-       * مسار التفعيل الآمن الخاص بها.
-       * هذا المسار مخصص للبطاقات المطبوعة
-       * القديمة التي تحتوي QR برقم البطاقة فقط.
-       */
-      if (
-        card.activation_mode === "secure_v2"
-      ) {
-        setStatus(
-          "هذه البطاقة تحتاج مسار التفعيل الآمن"
-        );
 
+      if (card.activation_mode === "secure_v2" && !getPendingActivationToken(cardCode)) {
+        setStatus("رابط التفعيل غير مكتمل. امسح QR البطاقة مجدداً.");
         setChecking(false);
         return;
       }
@@ -266,6 +265,44 @@ const [password, setPassword] =
           recoveryWrappingKey
         );
 
+      const activationToken = getPendingActivationToken(cardCode);
+      if (activationToken) {
+        const recoveryBytes = new TextEncoder().encode(newRecoveryKey);
+        const recoveryDigest = await crypto.subtle.digest("SHA-256", recoveryBytes);
+        recoveryBytes.fill(0);
+        const recoveryKeyHash = Array.from(new Uint8Array(recoveryDigest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const transferInput = new Uint8Array(vaultKeyBytes.length);
+        transferInput.set(vaultKeyBytes);
+        const transferDigest = await crypto.subtle.digest("SHA-256", transferInput.buffer);
+        transferInput.fill(0);
+        const transferProof = Array.from(new Uint8Array(transferDigest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const webAccessSecret = await deriveWebAccessSecret(vaultKeyBytes);
+
+        setActivationDraft({
+          p_card_code: cardCode,
+          p_activation_token: activationToken,
+          p_customer_name: customerName.trim(),
+          p_encrypted_vault_key: encryptedVaultKey,
+          p_recovery_encrypted_vault_key: recoveryEncryptedVaultKey,
+          p_password_salt: passwordSalt,
+          p_recovery_salt: recoverySalt,
+          p_password_iterations: PASSWORD_ITERATIONS,
+          p_recovery_iterations: RECOVERY_ITERATIONS,
+          p_crypto_version: CRYPTO_VERSION,
+          p_kdf_algorithm: KDF_ALGORITHM,
+          p_recovery_key_hash: recoveryKeyHash,
+          p_transfer_proof: transferProof,
+          p_web_access_secret: webAccessSecret,
+        });
+        setRecoveryKey(newRecoveryKey);
+        setRecoveryConfirmed(false);
+        setPassword("");
+        setConfirmPassword("");
+        setStatus("");
+        setStep(4);
+        return;
+      }
+
       const { data, error } =
         await supabase.rpc(
           "nexo_web_activate_legacy_card",
@@ -324,9 +361,6 @@ const [password, setPassword] =
       setRecoveryKey(
         newRecoveryKey
       );
-
-      setPassword("");
-      setConfirmPassword("");
       setStatus("");
       setStep(3);
     } catch (error) {
@@ -343,6 +377,42 @@ const [password, setPassword] =
       setCreating(false);
     }
   };
+
+  const activateSecureVault = async () => {
+    if (creating || !activationDraft) return;
+    if (!recoveryConfirmed) {
+      setStatus("أكد حفظ مفتاح الاسترداد قبل إتمام التفعيل");
+      return;
+    }
+
+    setCreating(true);
+    setStatus("جاري تأكيد التفعيل...");
+    try {
+      const { data: authData, error: authError } = await supabase.auth.getSession();
+      if (authError) throw authError;
+      if (!authData.session) {
+        if (!captchaToken.trim()) throw new Error("أكمل التحقق الأمني أولاً");
+        const { error } = await supabase.auth.signInAnonymously({ options: { captchaToken: captchaToken.trim() } });
+        if (error) throw error;
+      }
+
+      const { data, error } = await supabase.rpc("nexo_web_activate_secure_card", activationDraft);
+      if (error) throw error;
+      const result = data as ActivationResult | null;
+      if (!result?.ok) throw new Error("رفض الخادم التفعيل. تحقق من البطاقة والرمز ثم أعد المحاولة.");
+
+      clearPendingActivationToken(cardCode);
+      setActivationDraft(null);
+      setStatus("");
+      setStep(3);
+    } catch (error) {
+      console.error("Secure card activation failed");
+      setStatus(error instanceof Error ? error.message : "تعذر التحقق من نتيجة التفعيل؛ أعد المحاولة مع إبقاء الصفحة مفتوحة");
+    } finally {
+      setCreating(false);
+    }
+  };
+
 
   const copyRecoveryKey = async () => {
     try {
@@ -512,6 +582,26 @@ const [password, setPassword] =
               ) : (
                 "إنشاء الخزنة"
               )}
+            </button>
+          </>
+        )}
+
+        {step === 4 && (
+          <>
+            <h2 className="text-3xl font-black text-orange-500">احفظ مفتاح الاسترداد</h2>
+            <p className="mt-4 leading-7 text-gray-400">لن يتم استهلاك رمز البطاقة حتى تؤكد حفظ هذا المفتاح.</p>
+            <div dir="ltr" className="mt-6 break-all rounded-2xl border border-orange-500/30 bg-black/50 p-5 text-lg font-bold text-orange-400 sm:text-xl">{recoveryKey}</div>
+            <label className="mt-6 flex items-center justify-center gap-3 text-sm text-white/75">
+              <input type="checkbox" checked={recoveryConfirmed} onChange={(event) => setRecoveryConfirmed(event.target.checked)} />
+              حفظت مفتاح الاسترداد في مكان آمن خارج هذا الجهاز
+            </label>
+            <div className="mt-5">
+              <MigrationTurnstile onToken={setCaptchaToken} onError={setCaptchaError} />
+              {captchaError && <p className="mt-2 text-sm text-red-300">{captchaError}</p>}
+            </div>
+            {status && <p className="mt-5 font-bold text-red-400">{status}</p>}
+            <button type="button" onClick={() => void activateSecureVault()} disabled={creating || !recoveryConfirmed} className="mt-7 w-full rounded-3xl bg-orange-500 py-5 font-bold transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-50">
+              {creating ? "جاري تأكيد التفعيل..." : "تأكيد الحفظ وتفعيل البطاقة"}
             </button>
           </>
         )}
